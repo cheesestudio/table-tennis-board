@@ -12,6 +12,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   snapshot:
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
@@ -34,6 +36,7 @@ jobs:
               name, rating, games, wins = line.split('\t')
               assert name and 0 <= int(wins) <= int(games) and -10000 < int(rating) < 10000
           PY
+          echo "digest=sha256:$(sha256sum public/board.tsv | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           echo '<!doctype html><meta charset="utf-8"><title>Table Tennis</title><h1>Table Tennis</h1><a href="board.tsv">World ratings (TSV)</a>' > public/index.html
           if curl -fsS --max-time 15 https://cheesestudio.github.io/table-tennis-board/board.tsv -o old.tsv && cmp -s public/board.tsv old.tsv; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
@@ -45,3 +48,32 @@ jobs:
       - id: publish
         uses: actions/deploy-pages@v5
         if: steps.check.outputs.unchanged != 'true'
+  mirror:
+    needs: snapshot
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - name: Refresh the single read-only release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED: ${{ needs.snapshot.outputs.digest }}
+        run: |
+          set -euo pipefail
+          actual="$(gh release view board-latest --json assets --jq '.assets[] | select(.name=="board.tsv") | .digest')"
+          if [[ "$actual" == "$EXPECTED" && -n "$actual" ]]; then exit 0; fi
+          # Pages can have a short propagation delay. Never substitute an unverified download.
+          for wait in 0 5 15 30 45; do
+            sleep "$wait"
+            curl -fsS --max-filesize 3000000 --max-time 15 --retry 1 "https://cheesestudio.github.io/table-tennis-board/board.tsv?rev=$GITHUB_RUN_ID" -o board.tsv || continue
+            if [[ "sha256:$(sha256sum board.tsv | cut -d ' ' -f1)" == "$EXPECTED" ]]; then
+              gh release upload board-latest board.tsv --clobber
+              actual="$(gh release view board-latest --json assets --jq '.assets[] | select(.name=="board.tsv") | .digest')"
+              test "$actual" = "$EXPECTED"
+              exit 0
+            fi
+          done
+          echo "Waiting for Pages propagation. Preserved the last verified download."
+          exit 1
