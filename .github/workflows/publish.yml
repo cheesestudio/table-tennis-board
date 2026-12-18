@@ -1,0 +1,47 @@
+name: Publish leaderboard
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: board-deploy
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Read and check current public ratings
+        id: check
+        run: |
+          set -euo pipefail
+          mkdir public
+          curl --fail --silent --show-error --retry 3 --max-time 20 https://table-tennis-elo.cookie-global-leaderboard.workers.dev/board.tsv -o public/board.tsv
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('public/board.tsv')
+          assert 4 <= p.stat().st_size <= 3000000
+          header, *rows = p.read_text('utf8').splitlines()
+          assert header == 'TT1'
+          for line in rows:
+              name, rating, games, wins = line.split('\t')
+              assert name and 0 <= int(wins) <= int(games) and -10000 < int(rating) < 10000
+          PY
+          echo '<!doctype html><meta charset="utf-8"><title>Table Tennis</title><h1>Table Tennis</h1><a href="board.tsv">World ratings (TSV)</a>' > public/index.html
+          if curl -fsS --max-time 15 https://cheesestudio.github.io/table-tennis-board/board.tsv -o old.tsv && cmp -s public/board.tsv old.tsv; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.check.outputs.unchanged != 'true'
+        with:
+          path: public
+      - id: publish
+        uses: actions/deploy-pages@v5
+        if: steps.check.outputs.unchanged != 'true'
